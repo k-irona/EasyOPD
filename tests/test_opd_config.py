@@ -12,6 +12,14 @@ from verl.trainer.config import PPOConfig
 from verl.workers import teacher
 
 
+def test_trainer_logger_defaults_and_overrides():
+    defaults = OmegaConf.structured(PPOConfig())
+    assert OmegaConf.to_object(defaults).trainer.logger == ["console", "wandb"]
+    for backends in (["console"], ["console", "file", "tensorboard"]):
+        merged = OmegaConf.merge(defaults, {"trainer": {"logger": backends}})
+        assert OmegaConf.to_object(merged).trainer.logger == backends
+
+
 def test_external_teacher_is_independent_of_kl_and_self_distillation():
     config = OmegaConf.merge(
         OmegaConf.structured(PPOConfig()),

@@ -35,7 +35,7 @@ DRY_RUN=1 ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run"
 
 # 先跑两步，只输出到控制台。训练结束时默认仍会跑验证集。
 ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run" \
-  trainer.max_steps=2 'trainer.logger=["console"]' trainer.experiment_name=opd_smoke
+  trainer.max_steps=2 'trainer.logger=[console]' trainer.experiment_name=opd_smoke
 ```
 
 直接使用配置文件时，设置 `algorithm.adv_estimator=opd` 和 `worker.teacher.model.model_path`。旧配置如果只写 `opd` 而没有教师路径，会显示迁移警告并继续使用 OPSD。启动脚本会直接提示补全教师路径。
@@ -43,7 +43,7 @@ ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run" \
 - **教师权重**只参与打分，不参与优化器更新。教师和学生可使用不同的参数规模。教师若使用 LoRA，请先合并权重。
 - **输入兼容性**要求两边 token 与 ID 的映射、BOS、EOS 和 padding ID 一致。图文模型还需同一模型系列、兼容的视觉布局和预处理方式。教师上下文窗口须容纳原题和回答。当前没有跨分词器对齐。
 - **显存和续训**方面，示例将教师参数卸载到 CPU，关闭额外的 KL 参考模型和自动寻找旧检查点。恢复训练时请指定相同的教师权重和 `trainer.load_checkpoint_path`。如需参考模型，传入 `algorithm.disable_kl=false algorithm.use_kl_loss=true`，并为参考模型预留资源。
-- **日志**默认写入文件及 W&B。传入 `'trainer.logger=["console"]'` 可只看控制台。切换教师、数据或实验参数时请指定新的 `trainer.experiment_name`，避免覆盖之前的结果。
+- **日志**默认写入文件及 W&B。传入 `'trainer.logger=[console]'` 可只看控制台。切换教师、数据或实验参数时请指定新的 `trainer.experiment_name`，避免覆盖之前的结果。
 
 ### 只有问题，没有标准答案
 
@@ -52,7 +52,7 @@ ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run" \
 ```bash
 ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run" \
   data.train_files=./train.jsonl data.train_prompt_only=true data.val_files=null \
-  'trainer.logger=["console"]' trainer.experiment_name=opd_unlabeled
+  'trainer.logger=[console]' trainer.experiment_name=opd_unlabeled
 ```
 
 `data.val_files=null` 关闭验证。也可以指定单独带标签的验证集，用任务奖励跟踪效果。无标签训练不支持按奖励筛选样本，也不会报告虚构的零奖励。

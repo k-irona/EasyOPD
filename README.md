@@ -34,14 +34,14 @@ DRY_RUN=1 ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run"
 
 # External OPD. Use the console for this short training run.
 ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run" \
-  trainer.max_steps=2 'trainer.logger=["console"]' trainer.experiment_name=opd_smoke
+  trainer.max_steps=2 'trainer.logger=[console]' trainer.experiment_name=opd_smoke
 
 # Answer-conditioned self-distillation and a reward baseline.
 bash "$run"
 ADV_ESTIMATOR=grpo bash "$run"
 ```
 
-The full examples use file logging and W&B. Pass `'trainer.logger=["console"]'` to log locally. Update the experiment name for each new run. OPD disables automatic checkpoint discovery and the extra KL reference in this launcher. Specify `trainer.load_checkpoint_path` to resume, with the same teacher and tokenizer. Frozen teacher weights are loaded from the configured checkpoint on each launch.
+The full examples use file logging and W&B. Pass `'trainer.logger=[console]'` to log locally. Update the experiment name for each new run. OPD disables automatic checkpoint discovery and the extra KL reference in this launcher. Specify `trainer.load_checkpoint_path` to resume, with the same teacher and tokenizer. Frozen teacher weights are loaded from the configured checkpoint on each launch.
 
 ### OPD with unlabeled prompts
 
@@ -50,7 +50,7 @@ Training examples need only the prompt field in this mode. With the example's `d
 ```bash
 ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run" \
   data.train_files=./train.jsonl data.train_prompt_only=true data.val_files=null \
-  'trainer.logger=["console"]' trainer.experiment_name=opd_unlabeled
+  'trainer.logger=[console]' trainer.experiment_name=opd_unlabeled
 ```
 
 Use enough examples for one rollout batch after filtering (32 by default). This path skips the training reward and omits reward metrics. Keep `data.val_files` pointed at a labeled validation split to evaluate independently. Reward-based online filtering requires labels.

@@ -18,7 +18,7 @@ PPO config
 import os
 import warnings
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
-from typing import Optional, Tuple
+from typing import Optional
 
 from ..utils.py_functional import get_abs_path
 from ..workers.config import WorkerConfig
@@ -111,8 +111,8 @@ class TrainerConfig:
     """project name for logger"""
     experiment_name: str = "demo"
     """experiment name for logger"""
-    logger: Tuple[str] = ("console", "wandb")
-    """logger type, support `console`, `mlflow`, `swanlab`, `tensorboard`, `wandb`"""
+    logger: list[str] = field(default_factory=lambda: ["console", "wandb"])
+    """Logging backends include `console`, `file`, `mlflow`, `swanlab`, `tensorboard` and `wandb`."""
     nnodes: int = 1
     """number of nodes for training"""
     n_gpus_per_node: int = 8

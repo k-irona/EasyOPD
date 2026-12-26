@@ -45,6 +45,7 @@ def test_training_arguments(mode, samples):
     assert config.data.build_opsd_teacher == (mode == "opsd")
     assert config.worker.rollout.n == samples
     assert config.trainer.max_steps == 2
+    assert config.trainer.logger == ["file", "wandb"]
     assert f"_{mode}_" in config.trainer.experiment_name
     if mode == "opd":
         assert config.algorithm.disable_kl and not config.trainer.find_last_checkpoint
@@ -66,7 +67,11 @@ def test_reject_unsafe_launches(args, message):
 
 def test_unlabeled_opd_without_validation():
     result = preview(
-        "data.val_files=null", "data.train_prompt_only=true", ADV_ESTIMATOR="opd", TEACHER_MODEL_PATH="teacher"
+        "data.val_files=null",
+        "data.train_prompt_only=true",
+        "trainer.logger=[console]",
+        ADV_ESTIMATOR="opd",
+        TEACHER_MODEL_PATH="teacher",
     )
     assert result.returncode == 0, result.stderr
     overrides = OmegaConf.from_dotlist(shlex.split(result.stdout)[3:])
@@ -74,3 +79,4 @@ def test_unlabeled_opd_without_validation():
     config = OmegaConf.to_object(config)
     config.deep_post_init()
     assert config.data.train_prompt_only and config.data.val_files is None
+    assert config.trainer.logger == ["console"]
