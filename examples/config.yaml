@@ -1,5 +1,6 @@
 data:
   train_files: hiyouga/math12k@train
+  train_prompt_only: false  # external OPD can skip labels and training reward
   val_files: hiyouga/math12k@test
   prompt_key: problem
   answer_key: answer
@@ -8,6 +9,7 @@ data:
   image_dir: null
   video_fps: 2.0
   max_prompt_length: 2048
+  max_teacher_prompt_length: null  # OPSD defaults to max_prompt_length
   max_response_length: 2048
   rollout_batch_size: 512  # equivalent to verl's data.train_batch_size
   mini_rollout_batch_size: null  # equivalent to verl's data.gen_batch_size
@@ -21,7 +23,7 @@ data:
   filter_overlong_prompts: true
 
 algorithm:
-  adv_estimator: grpo
+  adv_estimator: grpo  # opd uses the frozen teacher below, opsd uses the actor and verified answers
   disable_kl: false
   use_kl_loss: true
   kl_penalty: low_var_kl
@@ -77,6 +79,17 @@ worker:
       temperature: 0.6
       top_p: 0.95
       n: 1
+
+  # OPD scores the original rollout with an independent checkpoint, even when KL is disabled.
+  teacher:
+    model:
+      model_path: null
+      trust_remote_code: false
+    fsdp:
+      torch_dtype: bf16
+      enable_cpu_offload: true
+    offload:
+      offload_params: false
 
   ref:
     fsdp:

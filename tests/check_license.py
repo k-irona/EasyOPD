@@ -16,7 +16,8 @@ import sys
 from pathlib import Path
 
 
-KEYWORDS = ("Copyright", "2024", "Bytedance")
+UPSTREAM_HEADER = ("Copyright", "2024", "Bytedance")
+EASYOPD_HEADER = ("Copyright", "EasyOPD contributors", "SPDX-License-Identifier: Apache-2.0")
 
 
 def main():
@@ -32,7 +33,8 @@ def main():
                 continue
 
             print(f"Check license: {path}")
-            assert all(keyword in license for keyword in KEYWORDS), f"File {path} does not contain license."
+            if not any(all(keyword in license for keyword in header) for header in (UPSTREAM_HEADER, EASYOPD_HEADER)):
+                raise ValueError(f"File {path} does not contain an upstream or EasyOPD license header.")
 
 
 if __name__ == "__main__":

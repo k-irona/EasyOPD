@@ -16,6 +16,7 @@ PPO config
 """
 
 import os
+import warnings
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from typing import Optional, Tuple
 
@@ -35,7 +36,9 @@ def recursive_post_init(dataclass_obj):
 @dataclass
 class DataConfig:
     train_files: str = ""
-    val_files: str = ""
+    val_files: Optional[str] = None
+    train_prompt_only: bool = False
+    """Skip answer loading and reward scoring for unlabeled external OPD training data."""
     prompt_key: str = "prompt"
     answer_key: str = "answer"
     image_key: str = "images"
@@ -73,7 +76,7 @@ class AlgorithmConfig:
     lam: float = 1.0
     """lambda value for ppo gae advantage estimator"""
     adv_estimator: str = "grpo"
-    """advantage estimator, support `gae`, `grpo`, `opsd`, `reinforce_plus_plus`, `remax`, `rloo`"""
+    """advantage estimator, including `opd` for a frozen teacher or `opsd` for self-distillation"""
     disable_kl: bool = False
     """disable reference model"""
     use_kl_loss: bool = False
@@ -157,6 +160,7 @@ class PPOConfig:
     trainer: TrainerConfig = field(default_factory=TrainerConfig)
 
     def post_init(self):
+        self._configure_distillation()
         self.worker.rollout.prompt_length = self.data.max_prompt_length
         self.worker.rollout.response_length = self.data.max_response_length
         self.worker.rollout.trust_remote_code = self.worker.actor.model.trust_remote_code
@@ -164,7 +168,44 @@ class PPOConfig:
         self.worker.actor.use_kl_loss = self.algorithm.use_kl_loss
         self.worker.actor.kl_penalty = self.algorithm.kl_penalty
         self.worker.actor.kl_coef = self.algorithm.kl_coef
-        if self.algorithm.adv_estimator in {"opsd", "opd"}:
+
+    def _configure_distillation(self):
+        teacher = self.worker.teacher
+        path = teacher.model.model_path
+        if path is not None and not path.strip():
+            raise ValueError("worker.teacher.model.model_path must be a non-empty model ID or path.")
+        if path and self.algorithm.adv_estimator != "opd":
+            raise ValueError("An external teacher requires algorithm.adv_estimator=opd.")
+        if self.algorithm.adv_estimator == "opd" and path is None:
+            warnings.warn(
+                "Legacy 'opd' without worker.teacher.model.model_path runs OPSD. Set adv_estimator=opsd "
+                "explicitly or supply an external teacher for OPD.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            self.algorithm.adv_estimator = "opsd"
+        if self.data.train_prompt_only:
+            if self.algorithm.adv_estimator != "opd" or self.algorithm.online_filtering:
+                raise ValueError("data.train_prompt_only requires external OPD without reward-based online filtering.")
+        if self.trainer.val_only and not self.data.val_files:
+            raise ValueError("Validation requires labeled data.val_files.")
+        if self.algorithm.adv_estimator in ("opd", "opsd") and self.worker.rollout.temperature <= 0:
+            raise ValueError("Distillation requires a positive worker.rollout.temperature for log probabilities.")
+        if self.algorithm.adv_estimator == "opd":
+            if self.data.build_opsd_teacher or self.data.build_opd_teacher:
+                raise ValueError("External OPD scores the student prompt. Disable privileged teacher prompts.")
+            if teacher.model.lora.rank:
+                raise ValueError("Use a merged checkpoint for the frozen OPD teacher.")
+            if teacher.fsdp.enable_cpu_offload and teacher.offload.offload_params:
+                raise ValueError("Choose either FSDP CPU offload or manual parameter offload for the OPD teacher.")
+            if not self.algorithm.disable_kl and not self.algorithm.use_kl_loss:
+                warnings.warn(
+                    "OPD ignores reward shaping. Applying reference KL through the actor loss instead.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                self.algorithm.use_kl_loss = True
+        if self.algorithm.adv_estimator == "opsd":
             self.data.build_opsd_teacher = True
             self.data.build_opd_teacher = True
 

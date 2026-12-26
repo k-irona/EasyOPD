@@ -37,13 +37,13 @@ class Runner:
 
         # instantiate tokenizer
         tokenizer = get_tokenizer(
-            config.worker.actor.model.model_path,
+            config.worker.actor.model.tokenizer_path,
             override_chat_template=config.data.override_chat_template,
             trust_remote_code=config.worker.actor.model.trust_remote_code,
             use_fast=True,
         )
         processor = get_processor(
-            config.worker.actor.model.model_path,
+            config.worker.actor.model.tokenizer_path,
             override_chat_template=config.data.override_chat_template,
             trust_remote_code=config.worker.actor.model.trust_remote_code,
             use_fast=True,
@@ -66,8 +66,12 @@ class Runner:
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
 
         RemoteRewardManager = ray.remote(AutoRewardManager).options(num_cpus=config.worker.reward.num_cpus)
-        reward_fn = RemoteRewardManager.remote(config.worker.reward, tokenizer)
-        val_reward_fn = RemoteRewardManager.remote(config.worker.reward, tokenizer)
+        reward_fn = None
+        if not config.data.train_prompt_only:
+            reward_fn = RemoteRewardManager.remote(config.worker.reward, tokenizer)
+        val_reward_fn = None
+        if config.data.val_files:
+            val_reward_fn = RemoteRewardManager.remote(config.worker.reward, tokenizer)
 
         train_dataloader, val_dataloader = create_dataloader(config.data, tokenizer, processor)
 

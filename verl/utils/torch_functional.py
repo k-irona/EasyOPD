@@ -62,7 +62,7 @@ def log_probs_from_logits(logits: torch.Tensor, labels: torch.Tensor) -> torch.T
     vocab_dim = logits.shape[-1]
     logits = logits.contiguous().view(-1, vocab_dim)
     labels = labels.contiguous().view(-1)
-    if FLAH_ATTN_CROSS_ENTROPY_LOSS_AVAILABLE:
+    if FLAH_ATTN_CROSS_ENTROPY_LOSS_AVAILABLE and logits.is_cuda:
         output = log_probs_from_logits_flash_attn(logits, labels)
     else:  # fall back to torch kernel, upcast logits to fp32
         output = -F.cross_entropy(logits.float(), labels, reduction="none")

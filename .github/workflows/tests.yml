@@ -7,6 +7,8 @@ on:
       - "main"
     paths:
       - "**/*.py"
+      - "examples/qwen2_5_vl_3b_geo3k_opsd.sh"
+      - "examples/config.yaml"
       - "**/requirements*.txt"
       - ".github/workflows/*.yml"
   pull_request:
@@ -14,6 +16,8 @@ on:
       - "main"
     paths:
       - "**/*.py"
+      - "examples/qwen2_5_vl_3b_geo3k_opsd.sh"
+      - "examples/config.yaml"
       - "**/requirements*.txt"
       - ".github/workflows/*.yml"
 

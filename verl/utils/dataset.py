@@ -115,6 +115,7 @@ class RLHFDataset(Dataset):
         max_pixels: Optional[int] = None,
         filter_overlong_prompts: bool = True,
         filter_overlong_prompts_workers: int = 16,
+        prompt_only: bool = False,
     ):
         self.tokenizer = tokenizer
         self.processor = processor
@@ -129,6 +130,7 @@ class RLHFDataset(Dataset):
         self.truncation = truncation
         self.build_opsd_teacher = build_opsd_teacher or build_opd_teacher
         self.build_opd_teacher = self.build_opsd_teacher
+        self.prompt_only = prompt_only
         self.min_pixels = min_pixels
         self.max_pixels = max_pixels
 
@@ -191,46 +193,24 @@ class RLHFDataset(Dataset):
             return [{"role": "user", "content": prompt_str}]
 
     def _build_opsd_teacher_messages(self, example: dict[str, Any]) -> list[dict[str, Any]]:
-        prompt_str: str = example[self.prompt_key]
-        if self.format_prompt:
-            format_prompt = Template(self.format_prompt.strip())
-            prompt_str = format_prompt.render(content=prompt_str)
+        answer = example.get(self.answer_key)
+        if answer is None or (isinstance(answer, str) and not answer.strip()):
+            raise ValueError(f"OPSD requires a verified answer in field {self.answer_key!r}.")
 
         privileged_prefix = (
             "Verified answer:\n"
-            f"{example[self.answer_key]}\n\n"
+            f"{answer}\n\n"
             "Use the verified answer as privileged context when evaluating the response.\n\n"
             "Problem:\n"
         )
-
-        if self.image_key in example:
-            content_list = []
-            for i, content in enumerate(prompt_str.split("<image>")):
-                if i == 0:
-                    content_list.append({"type": "text", "text": privileged_prefix})
-
-                if i != 0:
-                    content_list.append({"type": "image"})
-
-                if content:
-                    content_list.append({"type": "text", "text": content})
-
-            return [{"role": "user", "content": content_list}]
-        elif self.video_key in example:
-            content_list = []
-            for i, content in enumerate(prompt_str.split("<video>")):
-                if i == 0:
-                    content_list.append({"type": "text", "text": privileged_prefix})
-
-                if i != 0:
-                    content_list.append({"type": "video"})
-
-                if content:
-                    content_list.append({"type": "text", "text": content})
-
-            return [{"role": "user", "content": content_list}]
+        # Reuse the exact template and preserve the order of image/video placeholders.
+        messages = self._build_messages(example)
+        content = messages[0]["content"]
+        if isinstance(content, list):
+            content.insert(0, {"type": "text", "text": privileged_prefix})
         else:
-            return [{"role": "user", "content": privileged_prefix + prompt_str}]
+            messages[0]["content"] = privileged_prefix + content
+        return messages
 
     def _build_position_ids(
         self, input_ids: torch.Tensor, attention_mask: torch.Tensor, model_inputs: dict[str, Any]
@@ -406,9 +386,7 @@ class RLHFDataset(Dataset):
                 teacher_prompt = self.tokenizer.apply_chat_template(
                     teacher_messages, add_generation_prompt=True, tokenize=False
                 )
-                teacher_model_inputs = self.tokenizer(
-                    [teacher_prompt], add_special_tokens=False, return_tensors="pt"
-                )
+                teacher_model_inputs = self.tokenizer([teacher_prompt], add_special_tokens=False, return_tensors="pt")
                 teacher_input_ids = teacher_model_inputs.pop("input_ids")[0]
                 teacher_attention_mask = teacher_model_inputs.pop("attention_mask")[0]
                 teacher_position_ids = self._build_position_ids(
@@ -453,5 +431,8 @@ class RLHFDataset(Dataset):
             example["teacher_attention_mask"] = teacher_attention_mask
             example["teacher_position_ids"] = teacher_position_ids
 
-        example["ground_truth"] = example.pop(self.answer_key)
+        if self.prompt_only:
+            example.pop(self.answer_key, None)
+        else:
+            example["ground_truth"] = example.pop(self.answer_key)
         return example

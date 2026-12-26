@@ -51,7 +51,7 @@ from .core_algos import (
     compute_advantage_return,
     compute_kl,
     get_kl_controller,
-    is_opsd_adv_estimator,
+    is_distillation_adv_estimator,
 )
 from .metrics import (
     compute_data_metrics,
@@ -138,9 +138,7 @@ def apply_kl_penalty(data: DataProto, kl_ctrl: KLController, kl_penalty="kl"):
 def compute_advantage(data: DataProto, adv_estimator: AdvantageEstimator, gamma: float = 1.0, lam: float = 1.0):
     """Compute advantage estimates for policy optimization."""
     adv_inputs = {
-        "token_level_rewards": data.batch["token_level_rewards"],
         "response_mask": data.batch["response_mask"],
-        "index": data.non_tensor_batch["uid"],
         "gamma": gamma,
         "lam": lam,
     }
@@ -149,6 +147,13 @@ def compute_advantage(data: DataProto, adv_estimator: AdvantageEstimator, gamma:
 
     if "reward_baselines" in data.batch:
         adv_inputs["reward_baselines"] = data.batch["reward_baselines"]
+
+    if is_distillation_adv_estimator(adv_estimator):
+        adv_inputs["teacher_log_probs"] = data.batch["teacher_log_probs"]
+        adv_inputs["old_log_probs"] = data.batch["old_log_probs"]
+    else:
+        adv_inputs["token_level_rewards"] = data.batch["token_level_rewards"]
+        adv_inputs["index"] = data.non_tensor_batch["uid"]
 
     advantages, returns = compute_advantage_return(adv_estimator, **adv_inputs)
     data.batch["advantages"] = advantages
@@ -167,7 +172,7 @@ class RayPPOTrainer:
         tokenizer: PreTrainedTokenizer,
         processor: Optional[ProcessorMixin],
         train_dataloader: StatefulDataLoader,
-        val_dataloader: StatefulDataLoader,
+        val_dataloader: Optional[StatefulDataLoader],
         role_worker_mapping: dict[Role, Type[Worker]],
         resource_pool_manager: ResourcePoolManager,
         ray_worker_group_cls: Type[RayWorkerGroup] = RayWorkerGroup,
@@ -308,7 +313,7 @@ class RayPPOTrainer:
 
     def _save_checkpoint(self) -> None:
         # path: {save_checkpoint_path}/global_step_{global_step}/{actor,critic}
-        if self.val_reward_score > self.best_val_reward_score:
+        if self.val_reward_fn is not None and self.val_reward_score > self.best_val_reward_score:
             self.best_val_reward_score = self.val_reward_score
             self.best_global_step = self.global_step
 
@@ -603,7 +608,8 @@ class RayPPOTrainer:
                 batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
                 # compute reward
-                if "token_level_scores" not in batch.batch:
+                needs_reward = not self.config.data.train_prompt_only and "token_level_scores" not in batch.batch
+                if needs_reward:
                     with timer("reward", timing_raw):
                         reward_ref = self.reward_fn.compute_reward.remote(batch)
 
@@ -612,9 +618,13 @@ class RayPPOTrainer:
                     old_log_probs = self.actor_rollout_ref_wg.compute_log_probs(batch)
                     batch = batch.union(old_log_probs)
 
-                if is_opsd_adv_estimator(self.config.algorithm.adv_estimator):
+                estimator = self.config.algorithm.adv_estimator
+                if is_distillation_adv_estimator(estimator):
                     with timer("teacher", timing_raw):
-                        teacher_log_probs = self.actor_rollout_ref_wg.compute_opsd_teacher_log_probs(batch)
+                        if estimator == AdvantageEstimator.OPD:
+                            teacher_log_probs = self.actor_rollout_ref_wg.compute_opd_teacher_log_probs(batch)
+                        else:
+                            teacher_log_probs = self.actor_rollout_ref_wg.compute_opsd_teacher_log_probs(batch)
                         batch = batch.union(teacher_log_probs)
 
                 # compute ref_log_probs
@@ -630,7 +640,7 @@ class RayPPOTrainer:
                         batch = batch.union(values)
 
                 with timer("adv", timing_raw):
-                    if "token_level_scores" not in batch.batch:
+                    if needs_reward:
                         # get token level scores asynchronously
                         reward_tensor, reward_metrics = ray.get(reward_ref)
                         batch.batch["token_level_scores"] = reward_tensor
@@ -642,29 +652,24 @@ class RayPPOTrainer:
                         # apply kl penalty to reward
                         batch, kl_metrics = apply_kl_penalty(batch, self.kl_ctrl, self.config.algorithm.kl_penalty)
                         metrics.update(kl_metrics)
-                    else:
+                    elif "token_level_scores" in batch.batch:
                         batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
 
-                    if is_opsd_adv_estimator(self.config.algorithm.adv_estimator):
-                        advantages = (batch.batch["teacher_log_probs"] - batch.batch["old_log_probs"]).detach()
-                        advantages = advantages * batch.batch["response_mask"]
-                        batch.batch["advantages"] = advantages
-                        batch.batch["returns"] = advantages
-                        valid_advantages = torch.masked_select(advantages, batch.batch["response_mask"].bool())
+                    batch = compute_advantage(
+                        batch,
+                        adv_estimator=self.config.algorithm.adv_estimator,
+                        gamma=self.config.algorithm.gamma,
+                        lam=self.config.algorithm.lam,
+                    )
+                    if is_distillation_adv_estimator(estimator):
+                        prefix = AdvantageEstimator(estimator).value
+                        valid_advantages = batch.batch["advantages"][batch.batch["response_mask"].bool()]
                         metrics.update(
                             {
-                                "opsd/advantage_mean": valid_advantages.mean().item(),
-                                "opsd/advantage_max": valid_advantages.max().item(),
-                                "opsd/advantage_min": valid_advantages.min().item(),
+                                f"{prefix}/advantage_mean": valid_advantages.mean().item(),
+                                f"{prefix}/advantage_max": valid_advantages.max().item(),
+                                f"{prefix}/advantage_min": valid_advantages.min().item(),
                             }
-                        )
-                    else:
-                        # compute advantages, executed on the driver process
-                        batch = compute_advantage(
-                            batch,
-                            adv_estimator=self.config.algorithm.adv_estimator,
-                            gamma=self.config.algorithm.gamma,
-                            lam=self.config.algorithm.lam,
                         )
 
                 # update critic

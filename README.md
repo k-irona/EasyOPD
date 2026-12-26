@@ -1,73 +1,99 @@
-# EasyOPD: OPSD on top of EasyR1
+# EasyOPD
 
-[![GitHub Repo stars](https://img.shields.io/github/stars/k-irona/EasyOPD)](https://github.com/k-irona/EasyOPD/stargazers)
-[![Docker Pulls](https://img.shields.io/docker/pulls/hiyouga/verl)](https://hub.docker.com/r/hiyouga/verl/tags)
+[简体中文](README_zh.md) · [Training configuration](examples/config.yaml) · [Contributing](.github/CONTRIBUTING.md)
 
-EasyOPD is a lightweight fork of [EasyR1](https://github.com/hiyouga/EasyR1) for experimenting with **OPSD** in an existing GRPO-style RL training framework.
+EasyOPD trains language and vision-language models on responses sampled by the student. It builds on [EasyR1](https://github.com/hiyouga/EasyR1) and [verl](https://github.com/volcengine/verl), sharing the rollout, policy update and checkpoint code across three experiments.
 
-The implementation keeps EasyR1's rollout, log-prob recomputation, reference KL, actor update, checkpointing, and logging pipeline intact. OPSD is added as a minimal policy-gradient advantage replacement:
+| Mode | Who scores the response? | What the scorer sees | Default responses per prompt in the example |
+| --- | --- | --- | --- |
+| `opd` · on-policy distillation | A separate frozen checkpoint | The student's original prompt and sampled prefix | 1 |
+| `opsd` · on-policy self-distillation | The current actor under `no_grad` | The problem, a verified answer and the sampled prefix | 1 |
+| `grpo` · reward baseline | The configured reward function | Completed responses and task labels | 4 |
 
-```text
-A_t = sg[log pi_teacher(y_t | x, y_<t) - log pi_old(y_t | x, y_<t)]
+## Check the implementation on CPU
+
+```bash
+git clone https://github.com/k-irona/EasyOPD.git
+cd EasyOPD
+python -m pip install -r .github/requirements-test.txt
+python -m pytest -q tests --ignore=tests/test_dataset.py
 ```
 
-Here `sg` means stop-gradient. The teacher-side log-ratio is treated as a fixed token-level advantage, so gradients flow through the original policy-gradient loss instead of through the teacher log-prob computation.
+The CPU suite creates two tiny Qwen2 models locally, loads the teacher checkpoint, checks token scores against a direct forward pass and updates the student once. GPU sharding and generation are replaced in these tests. No model weights or datasets are downloaded by the offline tests. Run `tests/test_dataset.py` separately for the Qwen2.5-VL tokenizer and Geometry3K integration.
 
-> [!NOTE]
-> Current EasyOPD only supports OPSD through `algorithm.adv_estimator=opsd`. OPD with a separate external teacher model is not supported yet.
+## Run the Geometry3K example
 
-## Features
+Use a Linux CUDA environment with PyTorch, vLLM and FlashAttention for training. Install the project with `python -m pip install -e .` from the repository root. The [launcher](examples/qwen2_5_vl_3b_geo3k_opsd.sh) targets two GPUs with tensor parallelism of two. It starts with a Qwen2.5-VL-3B-Instruct student. Set `MODEL_PATH` to use a local copy.
 
-- Supported models
-  - Llama3/Qwen2/Qwen2.5/Qwen3 language models
-  - Qwen2-VL/Qwen2.5-VL/Qwen3-VL vision language models
-  - DeepSeek-R1 distill models
+```bash
+run=examples/qwen2_5_vl_3b_geo3k_opsd.sh
+teacher=Qwen/Qwen2.5-VL-7B-Instruct
 
-- Supported algorithms
-  - OPSD ![new](https://img.shields.io/badge/new-orange)
-  - GRPO
-  - DAPO
-  - Reinforce++
-  - ReMax
-  - RLOO
-  - GSPO
-  - CISPO
+# Inspect the command without starting Python, Ray or a model download.
+DRY_RUN=1 ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run"
 
-- OPSD changes on top of EasyR1
-  - Adds `algorithm.adv_estimator=opsd`
-  - Adds teacher-prompt construction with `data.build_opsd_teacher`
-  - Adds teacher log-prob recomputation on sampled response tokens
-  - Replaces GRPO/group-normalized reward advantages with detached teacher/student log-ratio advantages
-  - Reuses EasyR1's actor policy-gradient loss, optional reference KL, FSDP, vLLM rollout, and logger stack
+# External OPD. Use the console for this short training run.
+ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run" \
+  trainer.max_steps=2 'trainer.logger=["console"]' trainer.experiment_name=opd_smoke
 
-- Supported datasets
-  - Any text or vision-text dataset in the EasyR1 data format
+# Answer-conditioned self-distillation and a reward baseline.
+bash "$run"
+ADV_ESTIMATOR=grpo bash "$run"
+```
 
-- Supported tricks
-  - Padding-free training
-  - LoRA training
-  - Resuming from the latest/best checkpoint
-  - Wandb & SwanLab & Mlflow & Tensorboard tracking
+The full examples use file logging and W&B. Pass `'trainer.logger=["console"]'` to log locally. Update the experiment name for each new run. OPD disables automatic checkpoint discovery and the extra KL reference in this launcher. Specify `trainer.load_checkpoint_path` to resume, with the same teacher and tokenizer. Frozen teacher weights are loaded from the configured checkpoint on each launch.
 
-## Requirements
+### OPD with unlabeled prompts
 
-### Software Requirements
+Training examples need only the prompt field in this mode. With the example's `data.prompt_key=problem`, a line in `train.jsonl` can be `{"problem":"What is 17 times 23?"}`. Supply compatible image fields when the problem contains images. For text-only model pairs, choose a compatible student and teacher and use a text dataset.
 
-- Python 3.9+
-- transformers>=4.54.0
-- flash-attn>=2.4.3
-- vllm>=0.8.3
+```bash
+ADV_ESTIMATOR=opd TEACHER_MODEL_PATH="$teacher" bash "$run" \
+  data.train_files=./train.jsonl data.train_prompt_only=true data.val_files=null \
+  'trainer.logger=["console"]' trainer.experiment_name=opd_unlabeled
+```
+
+Use enough examples for one rollout batch after filtering (32 by default). This path skips the training reward and omits reward metrics. Keep `data.val_files` pointed at a labeled validation split to evaluate independently. Reward-based online filtering requires labels.
+
+### How the teacher is selected
+
+- Set `algorithm.adv_estimator=opd` and `worker.teacher.model.model_path` to load a frozen Hugging Face checkpoint. The teacher has its own model config and FSDP settings. It shares the actor's device mesh, input IDs, positions, media preprocessing and scoring temperature. Use merged weights for a teacher trained with adapters.
+- Student and teacher must share token-to-ID mappings and BOS, EOS and padding IDs. Multimodal models must also share the model family and compatible vision layout. There is no cross-tokenizer alignment. The teacher must cover the input context length. See [teacher validation](verl/workers/teacher.py).
+- Set `algorithm.adv_estimator=opsd` to score with the actor and a verified answer from `data.answer_key`. The answer stays out of the rollout prompt. `data.max_teacher_prompt_length` sets the separate teacher budget.
+- Older direct configs using `opd` without a teacher emit a migration warning and resolve to `opsd`. The Bash launcher requires an explicit teacher for `opd`.
+- For an additional reference KL penalty, set `algorithm.disable_kl=false algorithm.use_kl_loss=true`. This can require a third set of weights. The KL reference remains the initial student policy. The example offloads the external teacher to CPU between FSDP passes.
+
+## Objective and measurements
+
+For each valid response token, both distillation modes use the sampled-token advantage
+
+```text
+A_t = stop_gradient(log p_teacher(y_t | context, y_<t) - log p_old(y_t | x, y_<t))
+```
+
+The student generates each response once. The teacher scores those exact tokens. Only the student policy loss is differentiated. The [estimator](verl/trainer/core_algos.py) ignores padded positions and rejects non-finite scores on valid tokens. Labeled rewards are useful for evaluation. GRPO uses group-normalized rewards and needs at least two responses per prompt.
+
+| Measurement | Meaning |
+| --- | --- |
+| `opd/advantage_mean`, `opd/advantage_min`, `opd/advantage_max` | Teacher minus old-student log probability over valid tokens. OPSD uses the `opsd/` prefix. |
+| `timing_s/teacher`, `timing_per_token_ms/teacher` | Teacher scoring time and cost per valid input token, including the OPSD answer prefix when present |
+| `actor/pg_loss`, `actor/grad_norm`, `actor/kl_loss` | Update objective, gradient norm and optional reference penalty |
+| `val/reward_score`, `perf/throughput` | Task score on a labeled validation split and student tokens per second per GPU |
+
+For a controlled comparison, set `ROLLOUT_N=4`, the same `algorithm.disable_kl`, seed, student checkpoint, validation split and step budget in each run. Check how many prompts survive OPSD length filtering and compare time as well as validation scores. CPU checks establish implementation behavior only. GPU memory use and accuracy depend on the chosen checkpoints.
+
+## Training environment and inherited tools
 
 We provide a [Dockerfile](./Dockerfile) inherited from EasyR1 to build environments.
 
-The EasyR1 Docker image remains a practical starting point:
+These commands use the EasyR1 image.
 
 ```bash
 docker pull hiyouga/verl:ngc-th2.8.0-cu12.9-vllm0.11.0
 docker run -it --ipc=host --gpus=all hiyouga/verl:ngc-th2.8.0-cu12.9-vllm0.11.0
 ```
 
-If your environment does not support Docker, you can use **Apptainer**:
+The same image also runs under **Apptainer**.
 
 ```bash
 apptainer pull easyr1.sif docker://hiyouga/verl:ngc-th2.8.0-cu12.9-vllm0.11.0
@@ -76,123 +102,17 @@ apptainer shell --nv --cleanenv --bind /mnt/your_dir:/mnt/your_dir easyr1.sif
 
 Use `USE_MODELSCOPE_HUB=1` to download models from the ModelScope hub.
 
-### Hardware Requirements
-
-\* *estimated from EasyR1; OPSD adds teacher log-prob recomputation and may need extra memory/time.*
-
-| Method                   | Bits |  1.5B  |   3B   |   7B   |   32B   |   72B   |
-| ------------------------ | ---- | ------ | ------ | ------ | ------- | ------- |
-| OPSD/GRPO Full Fine-Tuning | AMP | 2*24GB | 4*40GB | 8*40GB | 16*80GB | 32*80GB |
-| OPSD/GRPO Full Fine-Tuning | BF16 | 1*24GB | 1*40GB | 4*40GB | 8*80GB | 16*80GB |
-| OPSD/GRPO LoRA Fine-Tuning | AMP | 1*12GB | 1*24GB | 2*32GB | 2*80GB | 4*80GB |
-
-> [!NOTE]
-> Use `worker.actor.fsdp.torch_dtype=bf16` and `worker.actor.optim.strategy=adamw_bf16` to enable bf16 training.
-
-## Tutorial: Run Qwen2.5-VL OPSD on Geometry3K in 3 Steps
-
-### Installation
+EasyOPD retains EasyR1's LoRA, distributed FSDP training, vLLM rollout and checkpoint merger. To export an actor checkpoint, replace the run and step names in this example.
 
 ```bash
-git clone https://github.com/k-irona/EasyOPD.git
-cd EasyOPD
-pip install -e .
+python3 scripts/model_merger.py --local_dir checkpoints/EasyOPD/opd_smoke/global_step_2/actor
 ```
 
-### OPSD Full Training
+For distributed deployment, see the [verl multi-node guide](https://verl.readthedocs.io/en/latest/start/multinode.html). Set `trainer.nnodes` and `trainer.n_gpus_per_node` for your cluster. Launch the script once on the Ray head.
 
-Set your local model path and launch the example script:
+Example datasets include [math12k](https://huggingface.co/datasets/hiyouga/math12k), [Geometry3K](https://huggingface.co/datasets/hiyouga/geometry3k), [multi-image VQA](https://huggingface.co/datasets/hiyouga/journeybench-multi-image-vqa) and [mixed text and image tasks](https://huggingface.co/datasets/hiyouga/rl-mixed-dataset).
 
-```bash
-export MODEL_PATH=/path/to/Qwen2.5-VL-3B-Instruct
-bash examples/qwen2_5_vl_3b_geo3k_opsd.sh
-```
-
-The key OPSD switch is:
-
-```bash
-algorithm.adv_estimator=opsd
-```
-
-### GRPO Baseline
-
-To run a GRPO baseline, keep the same EasyR1 training configuration and use:
-
-```bash
-algorithm.adv_estimator=grpo
-```
-
-### Merge Checkpoint in Hugging Face Format
-
-```bash
-python3 scripts/model_merger.py --local_dir checkpoints/EasyOPD/exp_name/global_step_1/actor
-```
-
-> [!TIP]
-> If you encounter issues with connecting to Hugging Face, consider using `export HF_ENDPOINT=https://hf-mirror.com`.
-
-## OPSD Metrics
-
-For OPSD, reward is still logged by the inherited EasyR1 pipeline, but reward is not the optimization target. The most relevant training curves are:
-
-- `actor/pg_loss`: policy-gradient objective using OPSD advantages
-- `actor/kl_loss`: reference KL loss when `algorithm.use_kl_loss=true`
-- `actor/grad_norm`: update stability
-- `opsd/advantage_mean`, `opsd/advantage_max`, `opsd/advantage_min`: teacher/student log-ratio scale
-
-The actor loss follows the original EasyR1 actor update path:
-
-```text
-actor_loss = actor/pg_loss + algorithm.kl_coef * actor/kl_loss
-```
-
-## Custom Dataset
-
-Please refer to the EasyR1 example datasets to prepare your own dataset.
-
-- Text dataset: https://huggingface.co/datasets/hiyouga/math12k
-- Image-text dataset: https://huggingface.co/datasets/hiyouga/geometry3k
-- Multi-image-text dataset: https://huggingface.co/datasets/hiyouga/journeybench-multi-image-vqa
-- Text-image mixed dataset: https://huggingface.co/datasets/hiyouga/rl-mixed-dataset
-
-For OPSD, each training sample must provide the normal prompt fields and an answer field. EasyOPD uses the answer to build a privileged teacher prompt for teacher log-prob scoring.
-
-## How to Understand EasyOPD
-
-EasyOPD inherits EasyR1's GRPO/PPO-style actor update and changes the advantage source for OPSD.
-
-- EasyR1 GRPO: group-normalized reward advantage
-- EasyOPD OPSD: detached token-level teacher/student log-ratio advantage
-
-The implementation is intentionally close to "a one-line change on top of RL implementations": it swaps the advantage tensor while keeping the policy-gradient training path.
-
-## How to Run 70B+ Model in Multi-node Environment
-
-1. Start the Ray head node.
-
-```bash
-ray start --head --port=6379 --dashboard-host=0.0.0.0
-```
-
-2. Start the Ray worker node and connect to the head node.
-
-```bash
-ray start --address=<head_node_ip>:6379
-```
-
-3. Check the Ray resource pool.
-
-```bash
-ray status
-```
-
-4. Run the training script on the Ray head node only.
-
-```bash
-bash examples/qwen2_5_vl_3b_geo3k_opsd.sh
-```
-
-See the [veRL multi-node documentation](https://verl.readthedocs.io/en/latest/start/multinode.html) for more details about multi-node training and Ray debugger.
+[Apache License 2.0](LICENSE)
 
 ## TODO
 

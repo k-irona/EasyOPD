@@ -1,5 +1,8 @@
 codetiming
 datasets
+einops
+omegaconf
+peft
 pillow
 pytest
 qwen-vl-utils
@@ -7,5 +10,6 @@ ray[default]
 ruff
 tensordict
 torch
+torchdata
 torchvision
 transformers>=4.54.0,<=4.57.0

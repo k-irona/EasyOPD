@@ -16,7 +16,7 @@ The main entry point to run the PPO algorithm
 """
 
 from contextlib import nullcontext
-from typing import Literal, Optional, Union, cast
+from typing import Callable, Literal, Optional, Union, cast
 
 import numpy as np
 import peft
@@ -63,9 +63,8 @@ from ..utils.torch_functional import (
     get_cosine_schedule_with_warmup,
 )
 from .config import ActorConfig, CriticConfig, FSDPConfig, ModelConfig, OptimConfig, WorkerConfig
-from .rollout import vLLMRollout
-from .sharding_manager import FSDPVLLMShardingManager
 from .sharding_manager.fsdp_ulysses import FSDPUlyssesShardingManager
+from .teacher import load_teacher_config
 
 
 class FSDPWorker(Worker):
@@ -90,6 +89,7 @@ class FSDPWorker(Worker):
         self._has_critic = self.role == "critic"
         self._has_rollout = self.role in ["rollout", "actor_rollout", "actor_rollout_ref"]
         self._has_ref = self.role in ["ref", "actor_rollout_ref"]
+        self._has_teacher = self._has_actor and self.config.teacher.model.model_path is not None
         if self._has_actor and self._has_critic:
             raise ValueError("Actor and critic cannot be both initialized.")
 
@@ -162,9 +162,9 @@ class FSDPWorker(Worker):
         fsdp_config: FSDPConfig,
         optim_config: Optional[OptimConfig],
         padding_free: bool,
-        role: Literal["actor", "critic", "ref"],
+        role: Literal["actor", "critic", "ref", "teacher"],
     ) -> None:
-        if role != "ref":  # ref model's tokenizer is same as actor
+        if role in ("actor", "critic"):
             self.tokenizer = get_tokenizer(
                 model_config.tokenizer_path,
                 trust_remote_code=model_config.trust_remote_code,
@@ -191,18 +191,24 @@ class FSDPWorker(Worker):
 
             self.print_rank0(f"Model config: {self.model_config}")
 
+        # Keep the actor config intact for rollout, reference, checkpointing and FLOP accounting.
+        hf_config = self.model_config
+        if role == "teacher":
+            hf_config = load_teacher_config(model_config, self.model_config, self.tokenizer)
+            self.print_rank0(f"Frozen OPD teacher: {model_config.model_path}")
+
         if padding_free:
-            apply_ulysses_patch(self.model_config.model_type)
+            apply_ulysses_patch(hf_config.model_type)
             self.print_rank0("Ulysses patch applied!")
 
         if fsdp_config.torch_dtype is None:
-            torch_dtype = torch.float32 if role != "ref" else torch.bfloat16
+            torch_dtype = torch.bfloat16 if role in ("ref", "teacher") else torch.float32
         else:
             torch_dtype = PrecisionType.to_dtype(fsdp_config.torch_dtype)
 
         if role == "critic":
             AutoClass = AutoModelForTokenClassification
-        elif type(self.model_config) in AutoModelForImageTextToText._model_mapping.keys():
+        elif type(hf_config) in AutoModelForImageTextToText._model_mapping.keys():
             AutoClass = AutoModelForImageTextToText
         else:
             AutoClass = AutoModelForCausalLM
@@ -210,7 +216,7 @@ class FSDPWorker(Worker):
         if (not fsdp_config.enable_rank0_init) or self.device_mesh.get_local_rank("fsdp") == 0:
             model = AutoClass.from_pretrained(
                 model_config.model_path,
-                config=self.model_config,
+                config=hf_config,
                 torch_dtype=torch_dtype,
                 attn_implementation="flash_attention_2",
                 device_map="cpu" if fsdp_config.enable_rank0_init else "cuda",
@@ -220,7 +226,7 @@ class FSDPWorker(Worker):
         else:
             with no_init_weights(), init_empty_weights():
                 model = AutoClass.from_config(
-                    self.model_config,
+                    hf_config,
                     torch_dtype=torch_dtype,
                     attn_implementation="flash_attention_2",
                     trust_remote_code=model_config.trust_remote_code,
@@ -229,8 +235,9 @@ class FSDPWorker(Worker):
         model = cast(PreTrainedModel, model)  # lint
         model.tie_weights()  # avoid hanging
 
-        if role == "ref":
+        if role in ("ref", "teacher"):
             model.requires_grad_(False)
+            model.eval()
 
         is_lora_model = self._is_lora and role == "actor"
         if is_lora_model:
@@ -257,7 +264,7 @@ class FSDPWorker(Worker):
         else:
             model = model.to(torch_dtype)
 
-        if model_config.enable_gradient_checkpointing:
+        if role in ("actor", "critic") and model_config.enable_gradient_checkpointing:
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
         if model_config.freeze_vision_tower:
@@ -372,6 +379,10 @@ class FSDPWorker(Worker):
             if self._use_optimizer_offload:
                 offload_fsdp_optimizer(optimizer=self.optimizer)
                 print_gpu_memory_usage(f"After offload {role} optimizer during init")
+        elif role == "teacher":
+            self.teacher_fsdp_module = fsdp_module
+            if self.config.teacher.offload.offload_params:
+                offload_fsdp_model(self.teacher_fsdp_module)
         else:
             self.ref_fsdp_module = fsdp_module
             if self._use_ref_param_offload:
@@ -379,6 +390,9 @@ class FSDPWorker(Worker):
                 print_gpu_memory_usage(f"After offload {role} model during init")
 
     def _build_rollout(self) -> None:
+        from .rollout import vLLMRollout
+        from .sharding_manager import FSDPVLLMShardingManager
+
         tp_size = self.config.rollout.tensor_parallel_size
         dp_size = self.world_size // tp_size
         if self.world_size % tp_size != 0:
@@ -445,6 +459,17 @@ class FSDPWorker(Worker):
                 actor_module=self.fsdp_module,
                 actor_optimizer=self.optimizer,
             )
+            if self._has_teacher:
+                self._build_model_optimizer(
+                    model_config=self.config.teacher.model,
+                    fsdp_config=self.config.teacher.fsdp,
+                    optim_config=None,
+                    padding_free=self.config.teacher.padding_free,
+                    role="teacher",
+                )
+                self.teacher_policy = DataParallelPPOActor(
+                    config=self.config.teacher, actor_module=self.teacher_fsdp_module
+                )
 
         if self._has_critic:
             from .critic.dp_critic import DataParallelPPOCritic  # lazy import
@@ -661,35 +686,45 @@ class FSDPWorker(Worker):
         output = output.to("cpu")
         return output
 
+    def _score_teacher(
+        self, data: DataProto, module: FSDP, score: Callable[[DataProto], torch.Tensor], offload: bool
+    ) -> DataProto:
+        self._process_multi_modal_inputs(data)
+        data = data.to(torch.cuda.current_device())
+        data.meta_info["temperature"] = self.config.rollout.temperature
+        if offload:
+            load_fsdp_model(module)
+
+        try:
+            with self.ulysses_sharding_manager:
+                data = self.ulysses_sharding_manager.preprocess_data(data)
+                output = DataProto.from_dict(tensors={"teacher_log_probs": score(data)})
+                output = self.ulysses_sharding_manager.postprocess_data(output)
+
+            if self.world_size > 1 and module._handle is not None:
+                module._handle.reshard(True)
+            return output.to("cpu")
+        finally:
+            if offload:
+                offload_fsdp_model(module)
+
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_opsd_teacher_log_probs(self, data: DataProto):
         assert self._has_actor
-
-        self._process_multi_modal_inputs(data)
-        data = data.to(torch.cuda.current_device())
-
-        if self._use_param_offload:
-            load_fsdp_model(self.fsdp_module)
-
-        data.meta_info["temperature"] = self.config.rollout.temperature
-        with self.ulysses_sharding_manager:
-            data = self.ulysses_sharding_manager.preprocess_data(data)
-            output = self.actor.compute_opsd_teacher_log_prob(data=data)
-            output = DataProto.from_dict(tensors={"teacher_log_probs": output})
-            output = self.ulysses_sharding_manager.postprocess_data(output)
-
-        if self.world_size > 1:
-            self.fsdp_module._handle.reshard(True)
-
-        if self._use_param_offload:
-            offload_fsdp_model(self.fsdp_module)
-
-        output = output.to("cpu")
-        return output
+        return self._score_teacher(
+            data, self.fsdp_module, self.actor.compute_opsd_teacher_log_prob, self._use_param_offload
+        )
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_opd_teacher_log_probs(self, data: DataProto):
-        return self.compute_opsd_teacher_log_probs(data)
+        if not self._has_teacher:
+            raise RuntimeError("OPD requires a frozen teacher. Set worker.teacher.model.model_path.")
+        return self._score_teacher(
+            data,
+            self.teacher_fsdp_module,
+            self.teacher_policy.compute_opd_teacher_log_prob,
+            self.config.teacher.offload.offload_params,
+        )
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_ref_log_probs(self, data: DataProto):

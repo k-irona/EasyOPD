@@ -160,17 +160,12 @@ class DataParallelPPOActor(BasePPOActor):
         teacher_position_ids = micro_batch["teacher_position_ids"]
         responses = micro_batch["responses"]
         response_mask = micro_batch["response_mask"]
-        batch_size, response_length = responses.shape
+        response_length = responses.size(-1)
 
         delta_position_id = torch.arange(
             1, response_length + 1, device=teacher_position_ids.device, dtype=teacher_position_ids.dtype
         )
-        delta_position_id = delta_position_id.view(1, -1).expand(batch_size, -1)
-        if teacher_position_ids.ndim == 3:  # qwen2vl mrope: (batch_size, 4, seq_length)
-            delta_position_id = delta_position_id.view(batch_size, 1, -1).expand(
-                batch_size, teacher_position_ids.size(1), -1
-            )
-
+        # Broadcast over both text [B, L] and multimodal [B, axes, L] positions.
         teacher_response_position_ids = teacher_position_ids[..., -1:] + delta_position_id
         teacher_batch = dict(micro_batch)
         teacher_batch["input_ids"] = torch.cat([teacher_prompts, responses], dim=-1)
@@ -285,8 +280,8 @@ class DataParallelPPOActor(BasePPOActor):
 
     @torch.no_grad()
     def compute_opd_teacher_log_prob(self, data: DataProto) -> torch.Tensor:
-        """Deprecated alias of compute_opsd_teacher_log_prob."""
-        return self.compute_opsd_teacher_log_prob(data)
+        """Score the original, unprivileged rollout with the frozen external policy."""
+        return self.compute_log_prob(data)
 
     def update_policy(self, data: DataProto) -> dict[str, Any]:
         self.actor_module.train()

@@ -46,8 +46,14 @@ def compute_length_metrics(batch: DataProto) -> dict[str, Any]:
 
 
 def compute_data_metrics(batch: DataProto, use_critic: bool = False) -> dict[str, Any]:
-    sequence_score = batch.batch["token_level_scores"].sum(-1)
-    sequence_reward = batch.batch["token_level_rewards"].sum(-1)
+    # Prompt-only OPD has no ground truth. Do not report fictional zero rewards.
+    reward_metrics = {}
+    if "token_level_scores" in batch.batch:
+        for name, key in (("score", "token_level_scores"), ("rewards", "token_level_rewards")):
+            values = batch.batch[key].sum(-1).detach()
+            reward_metrics[f"critic/{name}/mean"] = values.mean().item()
+            reward_metrics[f"critic/{name}/max"] = values.max().item()
+            reward_metrics[f"critic/{name}/min"] = values.min().item()
 
     advantages = batch.batch["advantages"]
     returns = batch.batch["returns"]
@@ -65,14 +71,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = False) -> dict[str
         return_var = torch.var(valid_returns)
 
     return {
-        # score
-        "critic/score/mean": torch.mean(sequence_score).detach().item(),
-        "critic/score/max": torch.max(sequence_score).detach().item(),
-        "critic/score/min": torch.min(sequence_score).detach().item(),
-        # reward
-        "critic/rewards/mean": torch.mean(sequence_reward).detach().item(),
-        "critic/rewards/max": torch.max(sequence_reward).detach().item(),
-        "critic/rewards/min": torch.min(sequence_reward).detach().item(),
+        **reward_metrics,
         # adv
         "critic/advantages/mean": torch.mean(valid_adv).detach().item(),
         "critic/advantages/max": torch.max(valid_adv).detach().item(),
@@ -104,6 +103,13 @@ def compute_timing_metrics(batch: DataProto, timing_raw: dict[str, float]) -> di
         **dict.fromkeys(["gen", "reward"], num_response_tokens),
         **dict.fromkeys(["ref", "old", "values", "adv", "update_critic", "update_actor"], num_overall_tokens),
     }
+    if "teacher" in timing_raw:
+        # Only OPSD prepends a privileged context. External OPD reuses the rollout input.
+        num_tokens_of_section["teacher"] = (
+            batch.batch["teacher_attention_mask"].sum().item() + num_response_tokens
+            if "teacher_attention_mask" in batch.batch
+            else num_overall_tokens
+        )
     return {
         **{f"timing_s/{name}": value for name, value in timing_raw.items()},
         **{

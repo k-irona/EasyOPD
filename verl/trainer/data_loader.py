@@ -23,7 +23,9 @@ from ..utils.dataset import RLHFDataset, collate_fn
 from .config import DataConfig
 
 
-def create_dataloader(config: DataConfig, tokenizer: PreTrainedTokenizer, processor: Optional[ProcessorMixin]) -> None:
+def create_dataloader(
+    config: DataConfig, tokenizer: PreTrainedTokenizer, processor: Optional[ProcessorMixin]
+) -> tuple[StatefulDataLoader, Optional[StatefulDataLoader]]:
     train_dataset = RLHFDataset(
         data_path=config.train_files,
         tokenizer=tokenizer,
@@ -39,6 +41,7 @@ def create_dataloader(config: DataConfig, tokenizer: PreTrainedTokenizer, proces
         truncation="right",
         format_prompt=config.format_prompt,
         build_opsd_teacher=config.build_opsd_teacher or config.build_opd_teacher,
+        prompt_only=config.train_prompt_only,
         min_pixels=config.min_pixels,
         max_pixels=config.max_pixels,
         filter_overlong_prompts=config.filter_overlong_prompts,
@@ -66,6 +69,11 @@ def create_dataloader(config: DataConfig, tokenizer: PreTrainedTokenizer, proces
         pin_memory=False,
         drop_last=True,
     )
+
+    if not len(train_dataloader):
+        raise ValueError("Training needs at least one complete batch after filtering.")
+    if not config.val_files:
+        return train_dataloader, None
 
     val_dataset = RLHFDataset(
         data_path=config.val_files,
@@ -102,7 +110,6 @@ def create_dataloader(config: DataConfig, tokenizer: PreTrainedTokenizer, proces
         drop_last=False,
     )
 
-    assert len(train_dataloader) >= 1
     assert len(val_dataloader) >= 1
     print(f"Size of train dataloader: {len(train_dataloader)}")
     print(f"Size of val dataloader: {len(val_dataloader)}")

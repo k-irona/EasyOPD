@@ -82,7 +82,7 @@ class AdvantageEstimator(str, Enum):
     GRPO = "grpo"
     GRPO_PASSK = "grpo_passk"
     OPSD = "opsd"
-    OPD = "opd"  # backwards-compatible alias for early EasyOPD experiments
+    OPD = "opd"
     REINFORCE_PLUS_PLUS = "reinforce_plus_plus"
     REMAX = "remax"
     RLOO = "rloo"
@@ -91,10 +91,15 @@ class AdvantageEstimator(str, Enum):
 ADV_ESTIMATOR_MAP: dict[str, Any] = {}
 
 
-def is_opsd_adv_estimator(name: Union[AdvantageEstimator, str]) -> bool:
-    """Return whether an advantage estimator name should use OPSD logic."""
+def is_distillation_adv_estimator(name: Union[AdvantageEstimator, str]) -> bool:
+    """Return whether the estimator uses a sampled-token teacher log ratio."""
     value = getattr(name, "value", name)
     return value in {AdvantageEstimator.OPSD.value, AdvantageEstimator.OPD.value}
+
+
+def is_opsd_adv_estimator(name: Union[AdvantageEstimator, str]) -> bool:
+    """Identify self-distillation after the legacy config has been resolved."""
+    return name == AdvantageEstimator.OPSD
 
 
 def get_kl_controller(algorithm_config: "AlgorithmConfig") -> KLController:
@@ -114,12 +119,13 @@ def get_kl_controller(algorithm_config: "AlgorithmConfig") -> KLController:
     return kl_ctrl
 
 
-def register_adv_estimator(name: AdvantageEstimator):
-    """Decorator to register a advantage estimator function with a given name."""
+def register_adv_estimator(name: AdvantageEstimator, *aliases: AdvantageEstimator):
+    """Register a single no-grad function for one or more estimators."""
 
     def decorator(fn):
         wrapped_fn = torch.no_grad()(fn)
-        ADV_ESTIMATOR_MAP[getattr(name, "value", name)] = wrapped_fn
+        for key in (name, *aliases):
+            ADV_ESTIMATOR_MAP[getattr(key, "value", key)] = wrapped_fn
         return wrapped_fn
 
     return decorator
@@ -128,6 +134,36 @@ def register_adv_estimator(name: AdvantageEstimator):
 def compute_advantage_return(name: AdvantageEstimator, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute advantage and return for a given advantage estimator."""
     return ADV_ESTIMATOR_MAP[getattr(name, "value", name)](**kwargs)
+
+
+@register_adv_estimator(AdvantageEstimator.OPSD, AdvantageEstimator.OPD)
+def compute_distillation_advantage(
+    teacher_log_probs: torch.Tensor,
+    old_log_probs: torch.Tensor,
+    response_mask: torch.Tensor,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compare teacher and student scores on the same student-sampled tokens.
+
+    The registry runs estimators under no_grad. As in GRPO, the critic-free
+    trainer also uses these values as returns for logging.
+    """
+    if teacher_log_probs.ndim != 2 or not (teacher_log_probs.shape == old_log_probs.shape == response_mask.shape):
+        raise ValueError(
+            "Distillation requires matching [batch, response_length] shapes for teacher_log_probs, old_log_probs "
+            f"and response_mask, got {teacher_log_probs.shape}, {old_log_probs.shape}, {response_mask.shape}."
+        )
+
+    valid = response_mask.bool()
+    if not valid.any():
+        raise ValueError("Distillation requires at least one valid response token in the batch.")
+
+    # Multiplying a padded NaN or infinity by zero would still produce NaN.
+    advantages = (teacher_log_probs - old_log_probs).masked_fill_(~valid, 0.0)
+    if not torch.isfinite(advantages).all():
+        raise ValueError("Distillation found a non-finite log ratio on a valid response token.")
+
+    return advantages, advantages
 
 
 @register_adv_estimator(AdvantageEstimator.GAE)
@@ -469,6 +505,10 @@ def compute_policy_loss(
             a float number indicating the mean entropy loss
 
     """
+    # Avoid a NaN ratio from subtracting two padded -inf scores before masking the loss.
+    padding = ~response_mask.bool()
+    log_probs = log_probs.masked_fill(padding, 0.0)
+    old_log_probs = old_log_probs.masked_fill(padding, 0.0)
     negative_approx_kl = log_probs - old_log_probs
     if loss_type in ["gspo", "gspo_token"]:
         # compute sequence-level importance ratio
@@ -496,8 +536,8 @@ def compute_policy_loss(
     if loss_type == "cispo":
         final_pg_loss = -advantages * log_probs * clipped_ratio.detach()
     elif loss_type == "sapo":
-        positive_token_mask =  (advantages >= 0).float()
-        negative_token_mask =  (advantages < 0).float()
+        positive_token_mask = (advantages >= 0).float()
+        negative_token_mask = (advantages < 0).float()
         gate_negative = 4.0 / tau_negative * torch.sigmoid(tau_negative * (ratio - 1.0))
         gate_positive = 4.0 / tau_positive * torch.sigmoid(tau_positive * (ratio - 1.0))
         final_pg_loss = -advantages * (positive_token_mask * gate_positive + negative_token_mask * gate_negative)

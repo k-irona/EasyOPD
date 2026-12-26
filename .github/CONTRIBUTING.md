@@ -1,64 +1,26 @@
-# Contributing to EasyR1
+# Contributing to EasyOPD
 
-Everyone is welcome to contribute, and we value everybody's contribution. Code contributions are not the only way to help the community. Answering questions, helping others, and improving the documentation are also immensely valuable.
+EasyOPD builds on [EasyR1](https://github.com/hiyouga/EasyR1). For changes specific to this fork, target [k-irona/EasyOPD](https://github.com/k-irona/EasyOPD) on `main`. Please follow the [code of conduct](CODE_OF_CONDUCT.md).
 
-It also helps us if you spread the word! Reference the library in blog posts about the awesome projects it made possible, shout out on Twitter every time it has helped you, or simply ⭐️ the repository to say thank you.
+## Reproducing a problem
 
-However you choose to contribute, please be mindful and respect our [code of conduct](CODE_OF_CONDUCT.md).
+Include the commit, estimator, launcher arguments, model family, tokenizer, versions of PyTorch, Transformers and vLLM, GPU layout and the first relevant traceback. For OPD, include the teacher family, offload mode and whether labels are enabled. Strip tokens, account details, private prompts and sensitive paths. A small synthetic example is often enough.
 
-**This guide was heavily inspired by [transformers guide to contributing](https://github.com/huggingface/transformers/blob/main/CONTRIBUTING.md).**
+## Testing a change
 
-## Ways to contribute
-
-There are several ways you can contribute to EasyR1:
-
-* Fix outstanding issues with the existing code.
-* Submit issues related to bugs or desired new features.
-* Contribute to the examples or to the documentation.
-
-### Style guide
-
-EasyR1 follows the [Google Python Style Guide](https://google.github.io/styleguide/pyguide.html), check it for details.
-
-### Create a Pull Request
-
-1. Fork the [repository](https://github.com/hiyouga/EasyR1) by clicking on the [Fork](https://github.com/hiyouga/EasyR1/fork) button on the repository's page. This creates a copy of the code under your GitHub user account.
-
-2. Clone your fork to your local disk, and add the base repository as a remote:
+Use an isolated environment and run from the repository root.
 
 ```bash
-git clone git@github.com:[username]/EasyR1.git
-cd EasyR1
-git remote add upstream https://github.com/hiyouga/EasyR1.git
+python -m pip install -r .github/requirements-test.txt
+python -m pytest -q tests --ignore=tests/test_dataset.py
+python -m ruff check examples scripts tests verl setup.py
+python tests/check_license.py scripts tests verl setup.py
 ```
 
-3. Create a new branch to hold your development changes:
+Bash is needed to check example arguments. The separate `python -m pytest -q tests/test_dataset.py` integration test fetches the Qwen2.5-VL tokenizer, processor and Geometry3K data on first use.
 
-```bash
-git checkout -b dev_your_branch
-```
+For a change to the estimator or teacher, include a deterministic CPU regression test. Keep the student rollout independent of verified answers and the teacher detached from the optimizer. Report GPU tests separately, including the exact command, rollout count, validation split and any untested configurations.
 
-4. Set up a development environment by running the following command in a virtual environment:
+## Submitting a change
 
-```bash
-pip install -e ".[dev]"
-```
-
-5. Check code before commit:
-
-```bash
-make commit
-make style && make quality
-```
-
-6. Submit changes:
-
-```bash
-git add .
-git commit -m "commit message"
-git fetch upstream
-git rebase upstream/main
-git push -u origin dev_your_branch
-```
-
-7. Create a merge request from your branch `dev_your_branch` at [origin repo](https://github.com/hiyouga/EasyR1).
+Create a branch in [your fork](https://github.com/k-irona/EasyOPD/fork). Open a pull request describing the problem, behavior change and commands you ran. Preserve existing license headers and use an Apache-2.0 SPDX header for original EasyOPD files.
